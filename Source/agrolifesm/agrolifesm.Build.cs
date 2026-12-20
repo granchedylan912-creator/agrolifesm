@@ -22,11 +22,10 @@ public class agrolifesm : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { "DeveloperSettings" });
+		PrivateDependencyModuleNames.AddRange(new string[] { });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"agrolifesm",
-			"agrolifesm/Farming",
 			"agrolifesm/Variant_Platforming",
 			"agrolifesm/Variant_Platforming/Animation",
 			"agrolifesm/Variant_Combat",
