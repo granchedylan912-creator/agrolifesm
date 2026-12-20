@@ -1,4 +1,4 @@
-// Champ cultivable découpé en grille de cases (labour -> semis -> pousse -> récolte).
+// Champ cultivable : définit la zone et la grille, et affiche son contenu. Les données sont dans UFarmSubsystem.
 
 #pragma once
 
@@ -12,26 +12,36 @@ class UInstancedStaticMeshComponent;
 class UStaticMesh;
 class UMaterialInterface;
 class UCropData;
+class UFarmSubsystem;
+struct FFarmFieldState;
 
 /**
- *  Composants d'instances pour une culture donnée : un ISM par étape de pousse.
+ *  Affichage d'un bloc du champ : un composant d'instances par contenu
+ *  (clé 0 = sol labouré, sinon (indice de culture << 8) | étape de pousse).
  */
 USTRUCT()
-struct FCropVisualSet
+struct FFieldChunkVisual
 {
 	GENERATED_BODY()
 
-	/** Un composant d'instances par étape (même index que UCropData::GrowthStageMeshes) */
 	UPROPERTY(Transient)
-	TArray<TObjectPtr<UInstancedStaticMeshComponent>> StageComponents;
+	TMap<int32, TObjectPtr<UInstancedStaticMeshComponent>> Components;
+
+	/** Hauteur du sol par case du bloc, en espace local (mesurée une fois, au premier contenu) */
+	TArray<float> GroundZ;
+
+	/** Révision des données déjà affichée */
+	uint32 RenderedRevision = 0;
+
+	/** Heure de jeu à laquelle une plante du bloc change d'étape */
+	double NextStageTime = TNumericLimits<double>::Max();
 };
 
 /**
  *  Champ rectangulaire découpé en grille.
  *
- *  Le champ ne connaît ni le joueur ni les véhicules : n'importe quel « outil »
- *  (personnage à pied, charrue, semoir, moissonneuse...) appelle simplement
- *  Plow / Seed / Harvest avec une position et un rayon de travail.
+ *  Le champ ne connaît ni le joueur ni les véhicules : n'importe quel outil
+ *  appelle Plow / Seed / Harvest avec une position et un rayon de travail.
  *
  *  Le rectangle est centré sur l'acteur, orienté selon sa rotation (lacet).
  *  L'échelle de l'acteur est ignorée : utiliser FieldSize pour dimensionner.
@@ -41,17 +51,12 @@ class AFarmField : public AActor
 {
 	GENERATED_BODY()
 
-	/** Racine de l'acteur */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Components", meta = (AllowPrivateAccess = "true"))
 	TObjectPtr<USceneComponent> Root;
 
 	/** Box de visualisation de la zone du champ (éditeur uniquement, sans collision) */
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Components", meta = (AllowPrivateAccess = "true"))
 	TObjectPtr<UBoxComponent> FieldBounds;
-
-	/** Instances de sol labouré (optionnel, voir PlowedGroundMesh) */
-	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Components", meta = (AllowPrivateAccess = "true"))
-	TObjectPtr<UInstancedStaticMeshComponent> PlowedGroundInstances;
 
 public:
 
@@ -61,6 +66,10 @@ public:
 	// Réglages
 	// ---------------------------------------------------------------------
 
+	/** Identifiant stable du champ (sauvegarde, rechargement World Partition). Généré automatiquement. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Farm Field")
+	FGuid FieldId;
+
 	/** Taille du champ en unités (X = longueur, Y = largeur). Arrondie au multiple de CellSize. */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field", meta = (ClampMin = "1"))
 	FVector2D FieldSize = FVector2D(2000.f, 2000.f);
@@ -69,20 +78,8 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field", meta = (ClampMin = "10"))
 	float CellSize = 100.f;
 
-	/** Multiplicateur de vitesse de pousse (ex. 60 pour tester rapidement) */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Farm Field|Growth", meta = (ClampMin = "0"))
-	float GrowthSpeedMultiplier = 1.f;
-
-	/** Intervalle du timer de mise à jour de la pousse, en secondes */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Growth", meta = (ClampMin = "0.05", Units = "s"))
-	float GrowthUpdateInterval = 1.f;
-
-	/** Si vrai, chaque case détecte la hauteur du terrain (trace vers le sol) au BeginPlay */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals")
-	bool bProjectCellsToGround = true;
-
 	/** Hauteur au-dessus / en dessous de l'acteur explorée pour trouver le sol */
-	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals", meta = (ClampMin = "0", EditCondition = "bProjectCellsToGround"))
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals", meta = (ClampMin = "0"))
 	float GroundTraceHalfHeight = 2000.f;
 
 	/** Rotation aléatoire (lacet) des plantes pour casser l'effet de grille */
@@ -97,14 +94,11 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals", meta = (ClampMin = "0"))
 	float PlantCullDistance = 0.f;
 
-	/**
-	 *  Mesh optionnel posé sur chaque case travaillée (labourée, semée, en pousse, mûre).
-	 *  Prévu pour un plan de 100x100 unités (ex. /Engine/BasicShapes/Plane) : il est mis à l'échelle de CellSize.
-	 */
+	/** Mesh optionnel posé sur chaque case travaillée, prévu pour un plan de 100x100 unités (ex. /Engine/BasicShapes/Plane) */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals")
 	TObjectPtr<UStaticMesh> PlowedGroundMesh;
 
-	/** Matériau optionnel du sol labouré (terre) */
+	/** Matériau optionnel du sol labouré */
 	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Farm Field|Visuals")
 	TObjectPtr<UMaterialInterface> PlowedGroundMaterial;
 
@@ -113,10 +107,10 @@ public:
 	bool bDrawDebugCells = false;
 
 	// ---------------------------------------------------------------------
-	// API de jeu (utilisée par le joueur aujourd'hui, par les outils du tracteur demain)
+	// API de jeu (joueur à pied, outils du tracteur)
 	// ---------------------------------------------------------------------
 
-	/** Laboure les cases en herbe dans le rayon. Renvoie le nombre de cases labourées. */
+	/** Laboure les cases non travaillées dans le rayon. Renvoie le nombre de cases labourées. */
 	UFUNCTION(BlueprintCallable, Category = "Farm Field")
 	int32 Plow(FVector Location, float Radius);
 
@@ -124,7 +118,7 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Farm Field")
 	int32 Seed(FVector Location, float Radius, UCropData* Crop);
 
-	/** Récolte les cases mûres dans le rayon. Renvoie la quantité récoltée (somme des rendements). */
+	/** Récolte les cases mûres dans le rayon. Renvoie la quantité récoltée. */
 	UFUNCTION(BlueprintCallable, Category = "Farm Field")
 	float Harvest(FVector Location, float Radius);
 
@@ -132,88 +126,71 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Farm Field")
 	ECropCellState GetCellStateAt(FVector Location, bool& bIsInField) const;
 
-	/** Données complètes de la case sous une position. Renvoie faux si hors du champ. */
-	UFUNCTION(BlueprintCallable, Category = "Farm Field")
-	bool GetCellAt(FVector Location, FFarmCell& OutCell) const;
-
 	/** Vrai si la position (projetée à plat) est dans le rectangle du champ */
 	UFUNCTION(BlueprintPure, Category = "Farm Field")
 	bool IsLocationInField(FVector Location) const;
 
-	/** Change la vitesse de pousse (pratique pour une commande de debug) */
-	UFUNCTION(BlueprintCallable, Category = "Farm Field")
-	void SetGrowthSpeedMultiplier(float NewMultiplier);
-
-	/** Remet tout le champ en herbe */
-	UFUNCTION(BlueprintCallable, Category = "Farm Field")
-	void ResetField();
-
-	/** Trouve le champ qui contient une position (nullptr si aucun). Utilisable par n'importe quel outil. */
+	/** Trouve le champ chargé qui contient une position (nullptr si aucun). Utilisable par n'importe quel outil. */
 	UFUNCTION(BlueprintCallable, Category = "Farm Field", meta = (WorldContext = "WorldContextObject"))
 	static AFarmField* FindFieldAtLocation(const UObject* WorldContextObject, FVector Location);
-
-	/** Nombre de cases en X et en Y */
-	UFUNCTION(BlueprintPure, Category = "Farm Field")
-	FIntPoint GetGridDimensions() const { return GridDimensions; }
 
 protected:
 
 	virtual void OnConstruction(const FTransform& Transform) override;
+	virtual void PostDuplicate(EDuplicateMode::Type DuplicateMode) override;
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 
 private:
 
-	/** Grille des cases, indexée par Y * GridDimensions.X + X */
+	/** Affichage de chaque bloc */
 	UPROPERTY(Transient)
-	TArray<FFarmCell> Cells;
+	TArray<FFieldChunkVisual> ChunkVisuals;
 
-	/** Composants d'instances créés à la volée pour chaque culture rencontrée */
 	UPROPERTY(Transient)
-	TMap<TObjectPtr<UCropData>, FCropVisualSet> CropVisuals;
+	TObjectPtr<UFarmSubsystem> Farm;
+
+	/** Données du champ, possédées par le sous-système (valide entre BeginPlay et EndPlay) */
+	FFarmFieldState* State = nullptr;
 
 	/** Nombre de cases en X / Y */
 	FIntPoint GridDimensions = FIntPoint(1, 1);
 
-	/** Vrai si les instances doivent être reconstruites */
-	bool bVisualsDirty = false;
-
-	/** Timer de mise à jour de la pousse */
-	FTimerHandle GrowthTimerHandle;
+	FTimerHandle VisualTimerHandle;
 
 	/** Recalcule les dimensions de la grille et la taille de la box */
 	void UpdateGridDimensions();
 
-	/** (Re)crée toutes les cases en herbe et détecte le sol */
-	void InitializeGrid();
-
-	/** Appelé par le timer : fait avancer la pousse */
-	void UpdateGrowth();
-
-	/** Transformée du champ sans échelle (toutes les positions locales en dépendent) */
+	/** Transformée du champ sans échelle */
 	FTransform GetFieldTransform() const;
 
 	/** Index de la case sous une position monde, INDEX_NONE si hors du champ */
 	int32 GetCellIndexAt(const FVector& WorldLocation) const;
 
-	/** Centre d'une case en espace local (Z = hauteur du sol détectée) */
+	/** Centre d'une case en espace local (Z = 0) */
 	FVector GetCellLocalCenter(int32 CellIndex) const;
 
 	/** Appelle Func pour chaque case dont le centre est dans le rayon (et toujours la case sous Location) */
-	void ForEachCellInRadius(const FVector& WorldLocation, float Radius, TFunctionRef<void(int32)> Func);
+	void ForEachCellInRadius(const FVector& WorldLocation, float Radius, TFunctionRef<void(int32)> Func) const;
 
-	/** Étape visuelle correspondant à l'état actuel d'une case */
-	static int32 ComputeVisualStage(const FFarmCell& Cell);
+	/** Durée de pousse de la culture d'une case */
+	float GetCellGrowthDuration(int32 Cell) const;
 
-	/** Met à jour l'étape visuelle d'une case et marque les visuels comme sales si elle change */
-	void RefreshCellVisualStage(FFarmCell& Cell);
+	/** Reconstruit l'affichage des blocs modifiés ou dont une plante change d'étape */
+	void RefreshVisuals();
 
-	/** Récupère (ou crée) les composants d'instances d'une culture */
-	FCropVisualSet& GetOrCreateVisualSet(UCropData* Crop);
+	/** Reconstruit l'affichage d'un bloc */
+	void RebuildChunk(int32 Chunk);
 
-	/** Reconstruit toutes les instances si nécessaire */
-	void RebuildVisualsIfDirty();
+	/** Mesure la hauteur du sol de chaque case d'un bloc */
+	void SampleChunkGround(int32 Chunk, FFieldChunkVisual& Visual) const;
 
-	/** Dessine un point de debug par case */
+	/** Composant d'instances d'un bloc pour une clé de contenu (créé au besoin) */
+	UInstancedStaticMeshComponent* GetOrCreateChunkComponent(FFieldChunkVisual& Visual, int32 Key, UStaticMesh* Mesh);
+
+	/** Étape visuelle (0 .. NumStages-1) pour une progression ; la dernière étape est réservée à la maturité */
+	static int32 ComputeVisualStage(float Progress, int32 NumStages);
+
+	/** Dessine un point de debug par case travaillée */
 	void DrawDebugCells() const;
 };

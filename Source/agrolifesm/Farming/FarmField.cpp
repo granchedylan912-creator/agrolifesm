@@ -1,12 +1,13 @@
 // Implémentation du champ cultivable.
 
 #include "FarmField.h"
+#include "FarmFieldState.h"
+#include "FarmSubsystem.h"
 #include "CropData.h"
 #include "Components/BoxComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
-#include "EngineUtils.h"
 #include "TimerManager.h"
 #include "DrawDebugHelpers.h"
 
@@ -14,7 +15,7 @@ DEFINE_LOG_CATEGORY(LogFarming);
 
 namespace FarmFieldConstants
 {
-	/** Hauteur de la box de visualisation (demi-hauteur) */
+	/** Demi-hauteur de la box de visualisation */
 	constexpr float BoundsHalfHeight = 50.f;
 
 	/** Petit décalage vertical du sol labouré pour éviter le z-fighting avec le terrain */
@@ -22,17 +23,22 @@ namespace FarmFieldConstants
 
 	/** Taille de référence du mesh de sol labouré (plan moteur de 100x100) */
 	constexpr float PlowedGroundMeshReferenceSize = 100.f;
+
+	/** Clé du sol labouré dans FFieldChunkVisual::Components */
+	constexpr int32 PlowedGroundKey = 0;
+
+	/** Fréquence de vérification des changements d'étape de pousse */
+	constexpr float VisualUpdateInterval = 1.f;
 }
 
 AFarmField::AFarmField()
 {
-	// Pas de Tick : la pousse est gérée par un timer
+	// Pas de Tick : l'affichage est vérifié par un timer
 	PrimaryActorTick.bCanEverTick = false;
 
 	Root = CreateDefaultSubobject<USceneComponent>(TEXT("Root"));
 	SetRootComponent(Root);
 
-	// Box visible seulement dans l'éditeur, sans aucune collision
 	FieldBounds = CreateDefaultSubobject<UBoxComponent>(TEXT("FieldBounds"));
 	FieldBounds->SetupAttachment(Root);
 	FieldBounds->SetCollisionEnabled(ECollisionEnabled::NoCollision);
@@ -41,13 +47,6 @@ AFarmField::AFarmField()
 	FieldBounds->SetHiddenInGame(true);
 	FieldBounds->ShapeColor = FColor(120, 200, 60);
 	FieldBounds->SetLineThickness(4.f);
-
-	// Instances de sol labouré (vide tant que PlowedGroundMesh n'est pas renseigné)
-	PlowedGroundInstances = CreateDefaultSubobject<UInstancedStaticMeshComponent>(TEXT("PlowedGroundInstances"));
-	PlowedGroundInstances->SetupAttachment(Root);
-	PlowedGroundInstances->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-	PlowedGroundInstances->SetCanEverAffectNavigation(false);
-	PlowedGroundInstances->SetCastShadow(false);
 
 	UpdateGridDimensions();
 }
@@ -60,13 +59,27 @@ void AFarmField::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
 
-	// Met à jour la box dès qu'on modifie la taille dans l'éditeur
 	UpdateGridDimensions();
 
-	PlowedGroundInstances->SetStaticMesh(PlowedGroundMesh);
-	if (PlowedGroundMaterial)
+	if (!FieldId.IsValid())
 	{
-		PlowedGroundInstances->SetMaterial(0, PlowedGroundMaterial);
+		FieldId = FGuid::NewGuid();
+		// Dans l'éditeur, la carte doit être réenregistrée pour garder cet identifiant
+		if (!GetWorld() || !GetWorld()->IsGameWorld())
+		{
+			MarkPackageDirty();
+		}
+	}
+}
+
+void AFarmField::PostDuplicate(EDuplicateMode::Type DuplicateMode)
+{
+	Super::PostDuplicate(DuplicateMode);
+
+	// Un champ copié dans l'éditeur est un nouveau champ ; la copie pour Play In Editor garde le même
+	if (DuplicateMode == EDuplicateMode::Normal)
+	{
+		FieldId = FGuid::NewGuid();
 	}
 }
 
@@ -74,15 +87,45 @@ void AFarmField::BeginPlay()
 {
 	Super::BeginPlay();
 
-	InitializeGrid();
+	UpdateGridDimensions();
 
-	// Timer de pousse (répété), indépendant du framerate
-	GetWorldTimerManager().SetTimer(GrowthTimerHandle, this, &AFarmField::UpdateGrowth, GrowthUpdateInterval, true);
+	Farm = GetWorld()->GetSubsystem<UFarmSubsystem>();
+	if (!Farm)
+	{
+		return;
+	}
+
+	Farm->RegisterField(this);
+	State = &Farm->GetOrCreateFieldState(FieldId, GridDimensions);
+
+	ChunkVisuals.Reset();
+	ChunkVisuals.SetNum(State->NumChunks());
+
+	// Rechargement World Partition : les données existantes sont réaffichées
+	RefreshVisuals();
+
+	GetWorldTimerManager().SetTimer(VisualTimerHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
+	{
+		RefreshVisuals();
+		if (bDrawDebugCells)
+		{
+			DrawDebugCells();
+		}
+	}), FarmFieldConstants::VisualUpdateInterval, true);
+
+	UE_LOG(LogFarming, Log, TEXT("%s : %d x %d cases, %d blocs"), *GetName(), GridDimensions.X, GridDimensions.Y, State->NumChunks());
 }
 
 void AFarmField::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
-	GetWorldTimerManager().ClearTimer(GrowthTimerHandle);
+	GetWorldTimerManager().ClearTimer(VisualTimerHandle);
+
+	// Les données restent dans le sous-système
+	if (Farm)
+	{
+		Farm->UnregisterField(this);
+	}
+	State = nullptr;
 
 	Super::EndPlay(EndPlayReason);
 }
@@ -93,51 +136,13 @@ void AFarmField::EndPlay(const EEndPlayReason::Type EndPlayReason)
 
 void AFarmField::UpdateGridDimensions()
 {
-	// Nombre de cases (au moins une dans chaque direction)
 	GridDimensions.X = FMath::Max(1, FMath::RoundToInt(FieldSize.X / CellSize));
 	GridDimensions.Y = FMath::Max(1, FMath::RoundToInt(FieldSize.Y / CellSize));
 
-	// La box couvre exactement la grille réelle
 	if (FieldBounds)
 	{
-		const FVector Extent(GridDimensions.X * CellSize * 0.5f, GridDimensions.Y * CellSize * 0.5f, FarmFieldConstants::BoundsHalfHeight);
-		FieldBounds->SetBoxExtent(Extent);
+		FieldBounds->SetBoxExtent(FVector(GridDimensions.X * CellSize * 0.5f, GridDimensions.Y * CellSize * 0.5f, FarmFieldConstants::BoundsHalfHeight));
 	}
-}
-
-void AFarmField::InitializeGrid()
-{
-	UpdateGridDimensions();
-
-	Cells.Reset();
-	Cells.SetNum(GridDimensions.X * GridDimensions.Y);
-
-	// Détection de la hauteur du sol pour chaque case (terrain non plat)
-	if (bProjectCellsToGround && GetWorld())
-	{
-		const FTransform FieldXf = GetFieldTransform();
-
-		FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(FarmFieldGround), false, this);
-		const FCollisionObjectQueryParams ObjectParams(ECC_WorldStatic);
-
-		for (int32 Index = 0; Index < Cells.Num(); ++Index)
-		{
-			const FVector LocalCenter = GetCellLocalCenter(Index);
-			const FVector Start = FieldXf.TransformPosition(FVector(LocalCenter.X, LocalCenter.Y, GroundTraceHalfHeight));
-			const FVector End = FieldXf.TransformPosition(FVector(LocalCenter.X, LocalCenter.Y, -GroundTraceHalfHeight));
-
-			FHitResult Hit;
-			if (GetWorld()->LineTraceSingleByObjectType(Hit, Start, End, ObjectParams, QueryParams))
-			{
-				Cells[Index].GroundZ = FieldXf.InverseTransformPosition(Hit.ImpactPoint).Z;
-			}
-		}
-	}
-
-	bVisualsDirty = true;
-	RebuildVisualsIfDirty();
-
-	UE_LOG(LogFarming, Log, TEXT("%s : grille initialisée (%d x %d cases de %.0f unités)"), *GetName(), GridDimensions.X, GridDimensions.Y, CellSize);
 }
 
 FTransform AFarmField::GetFieldTransform() const
@@ -150,23 +155,8 @@ FTransform AFarmField::GetFieldTransform() const
 
 int32 AFarmField::GetCellIndexAt(const FVector& WorldLocation) const
 {
-	if (Cells.IsEmpty())
-	{
-		return INDEX_NONE;
-	}
-
 	const FVector Local = GetFieldTransform().InverseTransformPosition(WorldLocation);
-
-	// Origine de la grille = coin (-X, -Y) du rectangle centré sur l'acteur
-	const int32 CellX = FMath::FloorToInt((Local.X + GridDimensions.X * CellSize * 0.5f) / CellSize);
-	const int32 CellY = FMath::FloorToInt((Local.Y + GridDimensions.Y * CellSize * 0.5f) / CellSize);
-
-	if (CellX < 0 || CellX >= GridDimensions.X || CellY < 0 || CellY >= GridDimensions.Y)
-	{
-		return INDEX_NONE;
-	}
-
-	return CellY * GridDimensions.X + CellX;
+	return FFarmFieldState::LocalToCell(FVector2D(Local), GridDimensions, CellSize);
 }
 
 FVector AFarmField::GetCellLocalCenter(int32 CellIndex) const
@@ -174,33 +164,27 @@ FVector AFarmField::GetCellLocalCenter(int32 CellIndex) const
 	const int32 CellX = CellIndex % GridDimensions.X;
 	const int32 CellY = CellIndex / GridDimensions.X;
 
-	const float LocalX = -GridDimensions.X * CellSize * 0.5f + (CellX + 0.5f) * CellSize;
-	const float LocalY = -GridDimensions.Y * CellSize * 0.5f + (CellY + 0.5f) * CellSize;
-	const float LocalZ = Cells.IsValidIndex(CellIndex) ? Cells[CellIndex].GroundZ : 0.f;
-
-	return FVector(LocalX, LocalY, LocalZ);
+	return FVector(
+		-GridDimensions.X * CellSize * 0.5f + (CellX + 0.5f) * CellSize,
+		-GridDimensions.Y * CellSize * 0.5f + (CellY + 0.5f) * CellSize,
+		0.f);
 }
 
-void AFarmField::ForEachCellInRadius(const FVector& WorldLocation, float Radius, TFunctionRef<void(int32)> Func)
+void AFarmField::ForEachCellInRadius(const FVector& WorldLocation, float Radius, TFunctionRef<void(int32)> Func) const
 {
-	if (Cells.IsEmpty())
-	{
-		return;
-	}
-
 	const FVector Local = GetFieldTransform().InverseTransformPosition(WorldLocation);
 	const float SafeRadius = FMath::Max(0.f, Radius);
 	const float HalfX = GridDimensions.X * CellSize * 0.5f;
 	const float HalfY = GridDimensions.Y * CellSize * 0.5f;
 
-	// Plage de cases candidates (boîte englobante du cercle), bornée à la grille
+	// Boîte englobante du cercle, bornée à la grille
 	const int32 MinX = FMath::Clamp(FMath::FloorToInt((Local.X - SafeRadius + HalfX) / CellSize), 0, GridDimensions.X - 1);
 	const int32 MaxX = FMath::Clamp(FMath::FloorToInt((Local.X + SafeRadius + HalfX) / CellSize), 0, GridDimensions.X - 1);
 	const int32 MinY = FMath::Clamp(FMath::FloorToInt((Local.Y - SafeRadius + HalfY) / CellSize), 0, GridDimensions.Y - 1);
 	const int32 MaxY = FMath::Clamp(FMath::FloorToInt((Local.Y + SafeRadius + HalfY) / CellSize), 0, GridDimensions.Y - 1);
 
-	// La case directement sous la position est toujours incluse (rayon 0 = une case)
-	const int32 CenterIndex = GetCellIndexAt(WorldLocation);
+	// La case sous la position est toujours incluse (rayon 0 = une case)
+	const int32 CenterIndex = FFarmFieldState::LocalToCell(FVector2D(Local), GridDimensions, CellSize);
 
 	const float RadiusSq = SafeRadius * SafeRadius;
 	for (int32 Y = MinY; Y <= MaxY; ++Y)
@@ -209,14 +193,18 @@ void AFarmField::ForEachCellInRadius(const FVector& WorldLocation, float Radius,
 		{
 			const int32 Index = Y * GridDimensions.X + X;
 			const FVector Center = GetCellLocalCenter(Index);
-			const float DistSq = FVector2D::DistSquared(FVector2D(Center.X, Center.Y), FVector2D(Local.X, Local.Y));
-
-			if (DistSq <= RadiusSq || Index == CenterIndex)
+			if (Index == CenterIndex || FVector2D::DistSquared(FVector2D(Center), FVector2D(Local)) <= RadiusSq)
 			{
 				Func(Index);
 			}
 		}
 	}
+}
+
+float AFarmField::GetCellGrowthDuration(int32 Cell) const
+{
+	const UCropData* Crop = Farm ? Farm->GetCrop(State->GetCrop(Cell)) : nullptr;
+	return Crop ? Crop->GrowthDuration : 1.f;
 }
 
 // -------------------------------------------------------------------------
@@ -225,110 +213,73 @@ void AFarmField::ForEachCellInRadius(const FVector& WorldLocation, float Radius,
 
 int32 AFarmField::Plow(FVector Location, float Radius)
 {
-	int32 NumChanged = 0;
-
-	ForEachCellInRadius(Location, Radius, [this, &NumChanged](int32 Index)
+	if (!State)
 	{
-		FFarmCell& Cell = Cells[Index];
-		if (Cell.State == ECropCellState::Grass)
-		{
-			Cell.State = ECropCellState::Plowed;
-			Cell.Crop = nullptr;
-			Cell.GrowthProgress = 0.f;
-			RefreshCellVisualStage(Cell);
-			++NumChanged;
-		}
-	});
-
-	if (NumChanged > 0)
-	{
-		// Le sol labouré doit apparaître
-		bVisualsDirty = true;
-		RebuildVisualsIfDirty();
+		return 0;
 	}
 
+	int32 NumChanged = 0;
+	ForEachCellInRadius(Location, Radius, [this, &NumChanged](int32 Cell)
+	{
+		NumChanged += State->Plow(Cell) ? 1 : 0;
+	});
+
+	RefreshVisuals();
 	return NumChanged;
 }
 
 int32 AFarmField::Seed(FVector Location, float Radius, UCropData* Crop)
 {
-	if (!Crop)
+	if (!State)
+	{
+		return 0;
+	}
+
+	const uint8 CropIndex = Farm->GetCropIndex(Crop);
+	if (CropIndex == FFarmFieldState::NoCrop)
 	{
 		UE_LOG(LogFarming, Warning, TEXT("%s : Seed appelé sans culture"), *GetName());
 		return 0;
 	}
 
-	if (Crop->GrowthStageMeshes.IsEmpty())
-	{
-		UE_LOG(LogFarming, Warning, TEXT("%s : la culture %s n'a aucun mesh d'étape, elle sera invisible"), *GetName(), *Crop->GetName());
-	}
-
+	const double Now = Farm->GetFarmTime();
 	int32 NumChanged = 0;
-
-	ForEachCellInRadius(Location, Radius, [this, Crop, &NumChanged](int32 Index)
+	ForEachCellInRadius(Location, Radius, [this, CropIndex, Now, &NumChanged](int32 Cell)
 	{
-		FFarmCell& Cell = Cells[Index];
-		if (Cell.State == ECropCellState::Plowed)
-		{
-			Cell.State = ECropCellState::Seeded;
-			Cell.Crop = Crop;
-			Cell.GrowthProgress = 0.f;
-			RefreshCellVisualStage(Cell);
-			++NumChanged;
-		}
+		NumChanged += State->Seed(Cell, CropIndex, Now) ? 1 : 0;
 	});
 
-	RebuildVisualsIfDirty();
+	RefreshVisuals();
 	return NumChanged;
 }
 
 float AFarmField::Harvest(FVector Location, float Radius)
 {
-	float TotalYield = 0.f;
-	int32 NumHarvested = 0;
-
-	ForEachCellInRadius(Location, Radius, [this, &TotalYield, &NumHarvested](int32 Index)
+	if (!State)
 	{
-		FFarmCell& Cell = Cells[Index];
-		if (Cell.State == ECropCellState::Ready && Cell.Crop)
-		{
-			TotalYield += Cell.Crop->YieldPerCell;
-			++NumHarvested;
+		return 0.f;
+	}
 
-			// Après la récolte, le sol redevient non travaillé : il faut relabourer
-			Cell.State = ECropCellState::Grass;
-			Cell.Crop = nullptr;
-			Cell.GrowthProgress = 0.f;
-			RefreshCellVisualStage(Cell);
+	const double Now = Farm->GetFarmTime();
+	float TotalYield = 0.f;
+	ForEachCellInRadius(Location, Radius, [this, Now, &TotalYield](int32 Cell)
+	{
+		const UCropData* Crop = Farm->GetCrop(State->GetCrop(Cell));
+		if (Crop && State->Harvest(Cell, Now, Crop->GrowthDuration) != FFarmFieldState::NoCrop)
+		{
+			TotalYield += Crop->YieldPerCell;
 		}
 	});
 
-	if (NumHarvested > 0)
-	{
-		bVisualsDirty = true;
-		RebuildVisualsIfDirty();
-	}
-
+	RefreshVisuals();
 	return TotalYield;
 }
 
 ECropCellState AFarmField::GetCellStateAt(FVector Location, bool& bIsInField) const
 {
-	const int32 Index = GetCellIndexAt(Location);
-	bIsInField = Cells.IsValidIndex(Index);
-	return bIsInField ? Cells[Index].State : ECropCellState::Grass;
-}
-
-bool AFarmField::GetCellAt(FVector Location, FFarmCell& OutCell) const
-{
-	const int32 Index = GetCellIndexAt(Location);
-	if (!Cells.IsValidIndex(Index))
-	{
-		return false;
-	}
-
-	OutCell = Cells[Index];
-	return true;
+	const int32 Cell = State ? GetCellIndexAt(Location) : INDEX_NONE;
+	bIsInField = Cell != INDEX_NONE;
+	return bIsInField ? State->GetCellState(Cell, Farm->GetFarmTime(), GetCellGrowthDuration(Cell)) : ECropCellState::Grass;
 }
 
 bool AFarmField::IsLocationInField(FVector Location) const
@@ -338,246 +289,213 @@ bool AFarmField::IsLocationInField(FVector Location) const
 		&& FMath::Abs(Local.Y) <= GridDimensions.Y * CellSize * 0.5f;
 }
 
-void AFarmField::SetGrowthSpeedMultiplier(float NewMultiplier)
-{
-	GrowthSpeedMultiplier = FMath::Max(0.f, NewMultiplier);
-}
-
-void AFarmField::ResetField()
-{
-	for (FFarmCell& Cell : Cells)
-	{
-		Cell.State = ECropCellState::Grass;
-		Cell.Crop = nullptr;
-		Cell.GrowthProgress = 0.f;
-		Cell.VisualStage = INDEX_NONE;
-	}
-
-	bVisualsDirty = true;
-	RebuildVisualsIfDirty();
-}
-
 AFarmField* AFarmField::FindFieldAtLocation(const UObject* WorldContextObject, FVector Location)
 {
-	UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull) : nullptr;
-	if (!World)
-	{
-		return nullptr;
-	}
-
-	for (TActorIterator<AFarmField> It(World); It; ++It)
-	{
-		if (It->IsLocationInField(Location))
-		{
-			return *It;
-		}
-	}
-
-	return nullptr;
+	const UWorld* World = GEngine ? GEngine->GetWorldFromContextObject(WorldContextObject, EGetWorldErrorMode::LogAndReturnNull) : nullptr;
+	const UFarmSubsystem* FarmSubsystem = World ? World->GetSubsystem<UFarmSubsystem>() : nullptr;
+	return FarmSubsystem ? FarmSubsystem->FindFieldAtLocation(Location) : nullptr;
 }
 
 // -------------------------------------------------------------------------
-// Pousse
+// Affichage par bloc
 // -------------------------------------------------------------------------
 
-void AFarmField::UpdateGrowth()
+int32 AFarmField::ComputeVisualStage(float Progress, int32 NumStages)
 {
-	const float ElapsedGameSeconds = GrowthUpdateInterval * GrowthSpeedMultiplier;
-
-	if (ElapsedGameSeconds > 0.f)
+	if (NumStages <= 1)
 	{
-		for (FFarmCell& Cell : Cells)
+		return 0;
+	}
+	if (Progress >= 1.f)
+	{
+		return NumStages - 1;
+	}
+	return FMath::Clamp(FMath::FloorToInt(Progress * (NumStages - 1)), 0, NumStages - 2);
+}
+
+void AFarmField::RefreshVisuals()
+{
+	if (!State)
+	{
+		return;
+	}
+
+	const double Now = Farm->GetFarmTime();
+	for (int32 Chunk = 0; Chunk < ChunkVisuals.Num(); ++Chunk)
+	{
+		const FFieldChunkVisual& Visual = ChunkVisuals[Chunk];
+		if (Visual.RenderedRevision != State->GetChunkRevision(Chunk) || Now >= Visual.NextStageTime)
 		{
-			if ((Cell.State != ECropCellState::Seeded && Cell.State != ECropCellState::Growing) || !Cell.Crop)
+			RebuildChunk(Chunk);
+		}
+	}
+}
+
+void AFarmField::SampleChunkGround(int32 Chunk, FFieldChunkVisual& Visual) const
+{
+	constexpr int32 CS = FFarmFieldState::ChunkSize;
+	Visual.GroundZ.Init(0.f, CS * CS);
+
+	const FIntPoint ChunkDims = State->GetChunkDims();
+	const int32 X0 = (Chunk % ChunkDims.X) * CS;
+	const int32 Y0 = (Chunk / ChunkDims.X) * CS;
+	const FTransform FieldXf = GetFieldTransform();
+
+	FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(FarmFieldGround), false, this);
+	const FCollisionObjectQueryParams ObjectParams(ECC_WorldStatic);
+
+	for (int32 LY = 0; LY < CS && Y0 + LY < GridDimensions.Y; ++LY)
+	{
+		for (int32 LX = 0; LX < CS && X0 + LX < GridDimensions.X; ++LX)
+		{
+			const FVector Center = GetCellLocalCenter((Y0 + LY) * GridDimensions.X + (X0 + LX));
+			const FVector Start = FieldXf.TransformPosition(FVector(Center.X, Center.Y, GroundTraceHalfHeight));
+			const FVector End = FieldXf.TransformPosition(FVector(Center.X, Center.Y, -GroundTraceHalfHeight));
+
+			FHitResult Hit;
+			if (GetWorld()->LineTraceSingleByObjectType(Hit, Start, End, ObjectParams, QueryParams))
+			{
+				Visual.GroundZ[LY * CS + LX] = FieldXf.InverseTransformPosition(Hit.ImpactPoint).Z;
+			}
+		}
+	}
+}
+
+UInstancedStaticMeshComponent* AFarmField::GetOrCreateChunkComponent(FFieldChunkVisual& Visual, int32 Key, UStaticMesh* Mesh)
+{
+	if (TObjectPtr<UInstancedStaticMeshComponent>* Existing = Visual.Components.Find(Key))
+	{
+		return *Existing;
+	}
+
+	UInstancedStaticMeshComponent* ISM = NewObject<UInstancedStaticMeshComponent>(this, NAME_None, RF_Transient);
+	ISM->SetStaticMesh(Mesh);
+	ISM->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+	ISM->SetCanEverAffectNavigation(false);
+
+	if (Key == FarmFieldConstants::PlowedGroundKey)
+	{
+		ISM->SetCastShadow(false);
+		if (PlowedGroundMaterial)
+		{
+			ISM->SetMaterial(0, PlowedGroundMaterial);
+		}
+	}
+	else if (PlantCullDistance > 0.f)
+	{
+		ISM->SetCullDistances(FMath::RoundToInt(PlantCullDistance * 0.8f), FMath::RoundToInt(PlantCullDistance));
+	}
+
+	ISM->SetupAttachment(Root);
+	ISM->RegisterComponent();
+	AddInstanceComponent(ISM);
+
+	Visual.Components.Add(Key, ISM);
+	return ISM;
+}
+
+void AFarmField::RebuildChunk(int32 Chunk)
+{
+	constexpr int32 CS = FFarmFieldState::ChunkSize;
+	FFieldChunkVisual& Visual = ChunkVisuals[Chunk];
+
+	const FIntPoint ChunkDims = State->GetChunkDims();
+	const int32 X0 = (Chunk % ChunkDims.X) * CS;
+	const int32 Y0 = (Chunk / ChunkDims.X) * CS;
+	const double Now = Farm->GetFarmTime();
+	const FTransform FieldXf = GetFieldTransform();
+	const float PlowedScale = CellSize / FarmFieldConstants::PlowedGroundMeshReferenceSize;
+
+	TMap<int32, TArray<FTransform>> Groups;
+	double NextStageTime = TNumericLimits<double>::Max();
+
+	for (int32 LY = 0; LY < CS && Y0 + LY < GridDimensions.Y; ++LY)
+	{
+		for (int32 LX = 0; LX < CS && X0 + LX < GridDimensions.X; ++LX)
+		{
+			const int32 Cell = (Y0 + LY) * GridDimensions.X + (X0 + LX);
+			const uint8 CropIndex = State->GetCrop(Cell);
+			if (State->GetSoil(Cell) == ESoilWork::Unworked && CropIndex == FFarmFieldState::NoCrop)
 			{
 				continue;
 			}
 
-			Cell.State = ECropCellState::Growing;
-			Cell.GrowthProgress = FMath::Min(1.f, Cell.GrowthProgress + ElapsedGameSeconds / FMath::Max(0.1f, Cell.Crop->GrowthDuration));
-
-			if (Cell.GrowthProgress >= 1.f)
+			// Hauteur du sol mesurée une seule fois par bloc, au premier contenu
+			if (Visual.GroundZ.IsEmpty())
 			{
-				Cell.State = ECropCellState::Ready;
+				SampleChunkGround(Chunk, Visual);
 			}
 
-			RefreshCellVisualStage(Cell);
-		}
-	}
+			FVector LocalCenter = GetCellLocalCenter(Cell);
+			LocalCenter.Z = Visual.GroundZ[LY * CS + LX];
 
-	// Les instances ne sont reconstruites que si une plante a changé d'étape
-	RebuildVisualsIfDirty();
+			if (PlowedGroundMesh && State->GetSoil(Cell) == ESoilWork::Plowed)
+			{
+				const FVector WorldPos = FieldXf.TransformPosition(LocalCenter + FVector(0.f, 0.f, FarmFieldConstants::PlowedGroundZOffset));
+				Groups.FindOrAdd(FarmFieldConstants::PlowedGroundKey).Emplace(FieldXf.GetRotation(), WorldPos, FVector(PlowedScale, PlowedScale, 1.f));
+			}
 
-	if (bDrawDebugCells)
-	{
-		DrawDebugCells();
-	}
-}
+			const UCropData* Crop = Farm->GetCrop(CropIndex);
+			const int32 NumStages = Crop ? Crop->GrowthStageMeshes.Num() : 0;
+			if (NumStages == 0)
+			{
+				continue;
+			}
 
-int32 AFarmField::ComputeVisualStage(const FFarmCell& Cell)
-{
-	if (!Cell.Crop)
-	{
-		return INDEX_NONE;
-	}
+			const float Progress = State->GetGrowthProgress(Cell, Now, Crop->GrowthDuration);
+			const int32 Stage = ComputeVisualStage(Progress, NumStages);
 
-	const int32 NumStages = Cell.Crop->GrowthStageMeshes.Num();
-	if (NumStages == 0)
-	{
-		return INDEX_NONE;
-	}
-
-	switch (Cell.State)
-	{
-	case ECropCellState::Seeded:
-		return 0;
-
-	case ECropCellState::Growing:
-		// La dernière étape est réservée à l'état « mûr »
-		return NumStages == 1 ? 0 : FMath::Clamp(FMath::FloorToInt(Cell.GrowthProgress * (NumStages - 1)), 0, NumStages - 2);
-
-	case ECropCellState::Ready:
-		return NumStages - 1;
-
-	default:
-		return INDEX_NONE;
-	}
-}
-
-void AFarmField::RefreshCellVisualStage(FFarmCell& Cell)
-{
-	const int32 NewStage = ComputeVisualStage(Cell);
-	if (NewStage != Cell.VisualStage)
-	{
-		Cell.VisualStage = NewStage;
-		bVisualsDirty = true;
-	}
-}
-
-// -------------------------------------------------------------------------
-// Visuels (instanced static meshes)
-// -------------------------------------------------------------------------
-
-FCropVisualSet& AFarmField::GetOrCreateVisualSet(UCropData* Crop)
-{
-	FCropVisualSet& VisualSet = CropVisuals.FindOrAdd(Crop);
-
-	// Un ISM par étape de pousse, créé une seule fois par culture
-	while (VisualSet.StageComponents.Num() < Crop->GrowthStageMeshes.Num())
-	{
-		const int32 StageIndex = VisualSet.StageComponents.Num();
-		const FName ComponentName = MakeUniqueObjectName(this, UInstancedStaticMeshComponent::StaticClass(),
-			*FString::Printf(TEXT("ISM_%s_Stage%d"), *Crop->GetName(), StageIndex));
-
-		UInstancedStaticMeshComponent* ISM = NewObject<UInstancedStaticMeshComponent>(this, ComponentName, RF_Transient);
-		ISM->SetStaticMesh(Crop->GrowthStageMeshes[StageIndex]);
-		ISM->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-		ISM->SetCanEverAffectNavigation(false);
-		if (PlantCullDistance > 0.f)
-		{
-			ISM->SetCullDistances(FMath::RoundToInt(PlantCullDistance * 0.8f), FMath::RoundToInt(PlantCullDistance));
-		}
-		ISM->SetupAttachment(Root);
-		ISM->RegisterComponent();
-		AddInstanceComponent(ISM);
-
-		VisualSet.StageComponents.Add(ISM);
-	}
-
-	return VisualSet;
-}
-
-void AFarmField::RebuildVisualsIfDirty()
-{
-	if (!bVisualsDirty)
-	{
-		return;
-	}
-	bVisualsDirty = false;
-
-	const FTransform FieldXf = GetFieldTransform();
-
-	// Regroupe les transformées par culture et par étape
-	TMap<UCropData*, TArray<TArray<FTransform>>> PlantTransforms;
-	TArray<FTransform> PlowedTransforms;
-
-	const float PlowedScale = CellSize / FarmFieldConstants::PlowedGroundMeshReferenceSize;
-
-	for (int32 Index = 0; Index < Cells.Num(); ++Index)
-	{
-		const FFarmCell& Cell = Cells[Index];
-		if (Cell.State == ECropCellState::Grass)
-		{
-			continue;
-		}
-
-		const FVector LocalCenter = GetCellLocalCenter(Index);
-
-		// Sol labouré sous toute case travaillée
-		if (PlowedGroundMesh)
-		{
-			const FVector WorldPos = FieldXf.TransformPosition(LocalCenter + FVector(0.f, 0.f, FarmFieldConstants::PlowedGroundZOffset));
-			PlowedTransforms.Emplace(FieldXf.GetRotation(), WorldPos, FVector(PlowedScale, PlowedScale, 1.f));
-		}
-
-		// Plante
-		if (Cell.Crop && Cell.VisualStage != INDEX_NONE)
-		{
-			TArray<TArray<FTransform>>& Stages = PlantTransforms.FindOrAdd(Cell.Crop);
-			Stages.SetNum(Cell.Crop->GrowthStageMeshes.Num());
+			// Prochain changement d'étape de cette plante
+			if (NumStages > 1 && Stage < NumStages - 1)
+			{
+				const double StageChange = State->GetSowTime(Cell) + Crop->GrowthDuration * static_cast<double>(Stage + 1) / (NumStages - 1);
+				NextStageTime = FMath::Min(NextStageTime, StageChange);
+			}
 
 			// Variation déterministe par case (stable d'une reconstruction à l'autre)
-			FRandomStream Random(Index * 7919 + 13);
+			FRandomStream Random(Cell * 7919 + 13);
 			const float Yaw = bRandomPlantYaw ? Random.FRandRange(0.f, 360.f) : 0.f;
 			const float Scale = Random.FRandRange(PlantScaleRange.X, PlantScaleRange.Y);
-
 			const FQuat Rotation = FieldXf.GetRotation() * FQuat(FVector::UpVector, FMath::DegreesToRadians(Yaw));
-			const FVector WorldPos = FieldXf.TransformPosition(LocalCenter);
-			Stages[Cell.VisualStage].Emplace(Rotation, WorldPos, FVector(Scale));
+
+			Groups.FindOrAdd((static_cast<int32>(CropIndex) << 8) | Stage).Emplace(Rotation, FieldXf.TransformPosition(LocalCenter), FVector(Scale));
 		}
 	}
 
-	// Sol labouré
-	PlowedGroundInstances->ClearInstances();
-	if (PlowedTransforms.Num() > 0)
+	// Vide les composants du bloc, puis ajoute chaque groupe en un seul appel
+	for (TPair<int32, TObjectPtr<UInstancedStaticMeshComponent>>& Pair : Visual.Components)
 	{
-		PlowedGroundInstances->AddInstances(PlowedTransforms, false, true);
+		Pair.Value->ClearInstances();
 	}
 
-	// Vide toutes les instances de plantes existantes
-	for (TPair<TObjectPtr<UCropData>, FCropVisualSet>& Pair : CropVisuals)
+	for (TPair<int32, TArray<FTransform>>& Group : Groups)
 	{
-		for (UInstancedStaticMeshComponent* ISM : Pair.Value.StageComponents)
+		UStaticMesh* Mesh = PlowedGroundMesh;
+		if (Group.Key != FarmFieldConstants::PlowedGroundKey)
 		{
-			if (ISM)
-			{
-				ISM->ClearInstances();
-			}
+			Mesh = Farm->GetCrop(static_cast<uint8>(Group.Key >> 8))->GrowthStageMeshes[Group.Key & 0xFF];
 		}
+		GetOrCreateChunkComponent(Visual, Group.Key, Mesh)->AddInstances(Group.Value, false, true);
 	}
 
-	// Ajoute les plantes par lot (un seul appel par étape)
-	for (TPair<UCropData*, TArray<TArray<FTransform>>>& Pair : PlantTransforms)
-	{
-		FCropVisualSet& VisualSet = GetOrCreateVisualSet(Pair.Key);
-		for (int32 Stage = 0; Stage < Pair.Value.Num() && Stage < VisualSet.StageComponents.Num(); ++Stage)
-		{
-			if (Pair.Value[Stage].Num() > 0 && VisualSet.StageComponents[Stage])
-			{
-				VisualSet.StageComponents[Stage]->AddInstances(Pair.Value[Stage], false, true);
-			}
-		}
-	}
+	Visual.NextStageTime = NextStageTime;
+	Visual.RenderedRevision = State->GetChunkRevision(Chunk);
 }
 
 void AFarmField::DrawDebugCells() const
 {
-	const FTransform FieldXf = GetFieldTransform();
+	if (!State)
+	{
+		return;
+	}
 
-	for (int32 Index = 0; Index < Cells.Num(); ++Index)
+	const FTransform FieldXf = GetFieldTransform();
+	const double Now = Farm->GetFarmTime();
+
+	for (int32 Cell = 0; Cell < State->NumCells(); ++Cell)
 	{
 		FColor Color;
-		switch (Cells[Index].State)
+		switch (State->GetCellState(Cell, Now, GetCellGrowthDuration(Cell)))
 		{
 		case ECropCellState::Plowed:	Color = FColor(110, 70, 30);	break;
 		case ECropCellState::Seeded:	Color = FColor::Yellow;			break;
@@ -586,7 +504,14 @@ void AFarmField::DrawDebugCells() const
 		default:						continue; // L'herbe n'est pas dessinée
 		}
 
-		const FVector WorldPos = FieldXf.TransformPosition(GetCellLocalCenter(Index) + FVector(0.f, 0.f, 20.f));
-		DrawDebugPoint(GetWorld(), WorldPos, 10.f, Color, false, GrowthUpdateInterval * 1.1f);
+		// Hauteur du sol mesurée pour l'affichage du bloc
+		constexpr int32 CS = FFarmFieldState::ChunkSize;
+		const TArray<float>& GroundZ = ChunkVisuals[State->GetChunkOfCell(Cell)].GroundZ;
+		const int32 LocalIndex = ((Cell / GridDimensions.X) % CS) * CS + (Cell % GridDimensions.X) % CS;
+		FVector LocalPos = GetCellLocalCenter(Cell);
+		LocalPos.Z = (GroundZ.IsValidIndex(LocalIndex) ? GroundZ[LocalIndex] : 0.f) + 20.f;
+
+		const FVector WorldPos = FieldXf.TransformPosition(LocalPos);
+		DrawDebugPoint(GetWorld(), WorldPos, 10.f, Color, false, FarmFieldConstants::VisualUpdateInterval * 1.1f);
 	}
 }

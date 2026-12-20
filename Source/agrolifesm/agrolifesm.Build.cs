@@ -22,7 +22,7 @@ public class agrolifesm : ModuleRules
 			"Slate"
 		});
 
-		PrivateDependencyModuleNames.AddRange(new string[] { });
+		PrivateDependencyModuleNames.AddRange(new string[] { "DeveloperSettings" });
 
 		PublicIncludePaths.AddRange(new string[] {
 			"agrolifesm",

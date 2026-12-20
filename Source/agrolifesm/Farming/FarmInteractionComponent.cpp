@@ -4,6 +4,7 @@
 #include "FarmField.h"
 #include "CropData.h"
 #include "FarmTractor.h"
+#include "FarmSubsystem.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
 #include "Engine/Engine.h"
@@ -107,6 +108,18 @@ float UFarmInteractionComponent::HarvestInFront()
 	}
 
 	const float Amount = Field->Harvest(GroundLocation, InteractionRadius);
+	if (Amount <= 0.f)
+	{
+		// Explique pourquoi rien n'a été récolté
+		bool bInField = false;
+		const ECropCellState CellState = Field->GetCellStateAt(GroundLocation, bInField);
+		const UFarmSubsystem* Farm = GetWorld()->GetSubsystem<UFarmSubsystem>();
+		ShowMessage(FString::Printf(TEXT("Récolte : rien de mûr ici (état : %s, heure de jeu : %.0f s)"),
+			*StaticEnum<ECropCellState>()->GetDisplayNameTextByValue(static_cast<int64>(CellState)).ToString(),
+			Farm ? Farm->GetFarmTime() : 0.0), FColor::Orange);
+		return 0.f;
+	}
+
 	TotalHarvested += Amount;
 	ShowMessage(FString::Printf(TEXT("Récolte : %.1f (total %.1f)"), Amount, TotalHarvested), FColor::Orange);
 	return Amount;
