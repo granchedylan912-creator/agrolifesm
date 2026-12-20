@@ -32,7 +32,7 @@ public:
 	TArray<TObjectPtr<UStaticMesh>> GrowthStageMeshes;
 
 	/** Durée totale de croissance, en secondes de jeu (avant multiplicateur de vitesse) */
-	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crop", meta = (ClampMin = "0.1", Units = "s"))
+	UPROPERTY(EditDefaultsOnly, BlueprintReadOnly, Category = "Crop", meta = (ClampMin = "0.1", ForceUnits = "s"))
 	float GrowthDuration = 600.f;
 
 	/** Quantité récoltée par case mûre (unité libre : litres, kg...) */

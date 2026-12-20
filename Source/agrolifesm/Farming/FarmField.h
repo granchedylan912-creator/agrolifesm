@@ -130,6 +130,9 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Farm Field")
 	bool IsLocationInField(FVector Location) const;
 
+	/** Mesure de performances : laboure et sème toutes les cases, reconstruit tout l'affichage et écrit les temps dans le journal */
+	void RunBenchmark(UCropData* Crop);
+
 	/** Trouve le champ chargé qui contient une position (nullptr si aucun). Utilisable par n'importe quel outil. */
 	UFUNCTION(BlueprintCallable, Category = "Farm Field", meta = (WorldContext = "WorldContextObject"))
 	static AFarmField* FindFieldAtLocation(const UObject* WorldContextObject, FVector Location);

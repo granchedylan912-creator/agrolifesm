@@ -10,6 +10,8 @@
 #include "Engine/World.h"
 #include "TimerManager.h"
 #include "DrawDebugHelpers.h"
+#include "EngineUtils.h"
+#include "HAL/IConsoleManager.h"
 
 DEFINE_LOG_CATEGORY(LogFarming);
 
@@ -321,15 +323,104 @@ void AFarmField::RefreshVisuals()
 	}
 
 	const double Now = Farm->GetFarmTime();
+	const double StartTime = FPlatformTime::Seconds();
+	int32 NumRebuilt = 0;
+
 	for (int32 Chunk = 0; Chunk < ChunkVisuals.Num(); ++Chunk)
 	{
 		const FFieldChunkVisual& Visual = ChunkVisuals[Chunk];
 		if (Visual.RenderedRevision != State->GetChunkRevision(Chunk) || Now >= Visual.NextStageTime)
 		{
 			RebuildChunk(Chunk);
+			++NumRebuilt;
 		}
 	}
+
+	// Signale les reconstructions assez longues pour se voir à l'écran
+	const double ElapsedMs = (FPlatformTime::Seconds() - StartTime) * 1000.0;
+	if (ElapsedMs >= 5.0)
+	{
+		UE_LOG(LogFarming, Log, TEXT("%s : %d bloc(s) reconstruit(s) en %.1f ms"), *GetName(), NumRebuilt, ElapsedMs);
+	}
 }
+
+void AFarmField::RunBenchmark(UCropData* Crop)
+{
+	if (!State || !Crop)
+	{
+		return;
+	}
+
+	const uint8 CropIndex = Farm->GetCropIndex(Crop);
+	const double Now = Farm->GetFarmTime();
+	const int32 NumCells = State->NumCells();
+
+	const double T0 = FPlatformTime::Seconds();
+	for (int32 Cell = 0; Cell < NumCells; ++Cell)
+	{
+		State->Plow(Cell);
+	}
+	const double T1 = FPlatformTime::Seconds();
+	for (int32 Cell = 0; Cell < NumCells; ++Cell)
+	{
+		State->Seed(Cell, CropIndex, Now);
+	}
+	const double T2 = FPlatformTime::Seconds();
+
+	// Premier affichage : inclut la mesure du sol de chaque bloc
+	RefreshVisuals();
+	const double T3 = FPlatformTime::Seconds();
+
+	// Second affichage forcé : reconstruction seule, sol déjà mesuré
+	for (FFieldChunkVisual& Visual : ChunkVisuals)
+	{
+		Visual.RenderedRevision = 0;
+	}
+	RefreshVisuals();
+	const double T4 = FPlatformTime::Seconds();
+
+	int32 NumInstances = 0;
+	int32 NumComponents = 0;
+	for (const FFieldChunkVisual& Visual : ChunkVisuals)
+	{
+		for (const TPair<int32, TObjectPtr<UInstancedStaticMeshComponent>>& Pair : Visual.Components)
+		{
+			NumInstances += Pair.Value->GetInstanceCount();
+			++NumComponents;
+		}
+	}
+
+	const FString Report = FString::Printf(
+		TEXT("Benchmark %s : %d cases, %d blocs, données %.1f Mo | labour %.1f ms, semis %.1f ms | affichage avec sol %.0f ms, sans sol %.0f ms | %d instances, %d composants"),
+		*GetName(), NumCells, State->NumChunks(), NumCells * 6.0 / (1024.0 * 1024.0),
+		(T1 - T0) * 1000.0, (T2 - T1) * 1000.0, (T3 - T2) * 1000.0, (T4 - T3) * 1000.0, NumInstances, NumComponents);
+
+	UE_LOG(LogFarming, Log, TEXT("%s"), *Report);
+	if (GEngine)
+	{
+		GEngine->AddOnScreenDebugMessage(-1, 60.f, FColor::Green, Report);
+	}
+}
+
+// Commande console : Farm.Benchmark [chemin du Data Asset de culture]
+static FAutoConsoleCommandWithWorldAndArgs GFarmBenchmarkCommand(
+	TEXT("Farm.Benchmark"),
+	TEXT("Laboure et sème toutes les cases des champs chargés, puis affiche les temps mesurés."),
+	FConsoleCommandWithWorldAndArgsDelegate::CreateStatic([](const TArray<FString>& Args, UWorld* World)
+	{
+		const FString CropPath = Args.Num() > 0 ? Args[0] : TEXT("/Game/Farming/DA_Ble.DA_Ble");
+		UCropData* Crop = LoadObject<UCropData>(nullptr, *CropPath);
+		if (!Crop || !World)
+		{
+			UE_LOG(LogFarming, Error, TEXT("Farm.Benchmark : culture introuvable (%s)"), *CropPath);
+			return;
+		}
+
+		for (TActorIterator<AFarmField> It(World); It; ++It)
+		{
+			It->RunBenchmark(Crop);
+		}
+	}));
 
 void AFarmField::SampleChunkGround(int32 Chunk, FFieldChunkVisual& Visual) const
 {
