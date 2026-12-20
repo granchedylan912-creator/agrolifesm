@@ -30,7 +30,10 @@ namespace FarmFieldConstants
 	constexpr int32 PlowedGroundKey = 0;
 
 	/** Fréquence de vérification des changements d'étape de pousse */
-	constexpr float VisualUpdateInterval = 1.f;
+	constexpr float VisualUpdateInterval = 0.05f;
+
+	/** Temps max de reconstruction de l'affichage par passage (évite les à-coups) */
+	constexpr double VisualBudgetMs = 2.0;
 }
 
 AFarmField::AFarmField()
@@ -104,11 +107,11 @@ void AFarmField::BeginPlay()
 	ChunkVisuals.SetNum(State->NumChunks());
 
 	// Rechargement World Partition : les données existantes sont réaffichées
-	RefreshVisuals();
+	RefreshVisuals(FarmFieldConstants::VisualBudgetMs);
 
 	GetWorldTimerManager().SetTimer(VisualTimerHandle, FTimerDelegate::CreateWeakLambda(this, [this]()
 	{
-		RefreshVisuals();
+		RefreshVisuals(FarmFieldConstants::VisualBudgetMs);
 		if (bDrawDebugCells)
 		{
 			DrawDebugCells();
@@ -226,7 +229,7 @@ int32 AFarmField::Plow(FVector Location, float Radius)
 		NumChanged += State->Plow(Cell) ? 1 : 0;
 	});
 
-	RefreshVisuals();
+	RefreshVisuals(FarmFieldConstants::VisualBudgetMs);
 	return NumChanged;
 }
 
@@ -251,7 +254,7 @@ int32 AFarmField::Seed(FVector Location, float Radius, UCropData* Crop)
 		NumChanged += State->Seed(Cell, CropIndex, Now) ? 1 : 0;
 	});
 
-	RefreshVisuals();
+	RefreshVisuals(FarmFieldConstants::VisualBudgetMs);
 	return NumChanged;
 }
 
@@ -273,7 +276,7 @@ float AFarmField::Harvest(FVector Location, float Radius)
 		}
 	});
 
-	RefreshVisuals();
+	RefreshVisuals(FarmFieldConstants::VisualBudgetMs);
 	return TotalYield;
 }
 
@@ -315,7 +318,7 @@ int32 AFarmField::ComputeVisualStage(float Progress, int32 NumStages)
 	return FMath::Clamp(FMath::FloorToInt(Progress * (NumStages - 1)), 0, NumStages - 2);
 }
 
-void AFarmField::RefreshVisuals()
+void AFarmField::RefreshVisuals(double BudgetMs)
 {
 	if (!State)
 	{
@@ -324,13 +327,30 @@ void AFarmField::RefreshVisuals()
 
 	const double Now = Farm->GetFarmTime();
 	const double StartTime = FPlatformTime::Seconds();
+	const double Deadline = StartTime + BudgetMs / 1000.0;
 	int32 NumRebuilt = 0;
 
-	for (int32 Chunk = 0; Chunk < ChunkVisuals.Num(); ++Chunk)
+	// Passe 0 : blocs modifiés par un outil (le joueur doit voir son travail tout de suite)
+	// Passe 1 : blocs dont une plante change d'étape (peut attendre quelques images)
+	for (int32 Pass = 0; Pass < 2; ++Pass)
 	{
-		const FFieldChunkVisual& Visual = ChunkVisuals[Chunk];
-		if (Visual.RenderedRevision != State->GetChunkRevision(Chunk) || Now >= Visual.NextStageTime)
+		for (int32 Chunk = 0; Chunk < ChunkVisuals.Num(); ++Chunk)
 		{
+			const FFieldChunkVisual& Visual = ChunkVisuals[Chunk];
+			const bool bModified = Visual.RenderedRevision != State->GetChunkRevision(Chunk);
+			const bool bNeedsRebuild = (Pass == 0) ? bModified : (Now >= Visual.NextStageTime);
+			if (!bNeedsRebuild)
+			{
+				continue;
+			}
+
+			// Au moins un bloc par appel pour toujours avancer, puis arrêt une fois le budget dépassé
+			if (NumRebuilt > 0 && FPlatformTime::Seconds() >= Deadline)
+			{
+				Pass = 2;
+				break;
+			}
+
 			RebuildChunk(Chunk);
 			++NumRebuilt;
 		}
@@ -368,7 +388,7 @@ void AFarmField::RunBenchmark(UCropData* Crop)
 	const double T2 = FPlatformTime::Seconds();
 
 	// Premier affichage : inclut la mesure du sol de chaque bloc
-	RefreshVisuals();
+	RefreshVisuals(TNumericLimits<double>::Max());
 	const double T3 = FPlatformTime::Seconds();
 
 	// Second affichage forcé : reconstruction seule, sol déjà mesuré
@@ -376,7 +396,7 @@ void AFarmField::RunBenchmark(UCropData* Crop)
 	{
 		Visual.RenderedRevision = 0;
 	}
-	RefreshVisuals();
+	RefreshVisuals(TNumericLimits<double>::Max());
 	const double T4 = FPlatformTime::Seconds();
 
 	int32 NumInstances = 0;

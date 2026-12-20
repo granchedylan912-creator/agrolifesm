@@ -179,8 +179,11 @@ private:
 	/** Durée de pousse de la culture d'une case */
 	float GetCellGrowthDuration(int32 Cell) const;
 
-	/** Reconstruit l'affichage des blocs modifiés ou dont une plante change d'étape */
-	void RefreshVisuals();
+	/**
+	 *  Reconstruit l'affichage des blocs modifiés, puis de ceux dont une plante change d'étape,
+	 *  en s'arrêtant après BudgetMs (au moins un bloc par appel). Le reste est traité aux passages suivants.
+	 */
+	void RefreshVisuals(double BudgetMs);
 
 	/** Reconstruit l'affichage d'un bloc */
 	void RebuildChunk(int32 Chunk);
