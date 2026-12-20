@@ -1,0 +1,17 @@
+# Fichiers générés par Unreal et Visual Studio (reconstruits automatiquement)
+Binaries/
+DerivedDataCache/
+Intermediate/
+Saved/
+.vs/
+*.sln
+*.slnx
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# Mêmes dossiers générés dans les futurs plugins
+Plugins/**/Binaries/
+Plugins/**/Intermediate/
