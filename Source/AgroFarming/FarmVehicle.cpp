@@ -26,8 +26,13 @@ AFarmVehicle::AFarmVehicle()
 	// La caméra tourne autour du véhicule sans le faire tourner
 	bUseControllerRotationYaw = false;
 
+	// La caisse doit être simulée, sinon le véhicule reste figé (constaté sur le châssis d'essai)
+	GetMesh()->BodyInstance.bSimulatePhysics = true;
+
 	CameraBoom = CreateDefaultSubobject<USpringArmComponent>(TEXT("CameraBoom"));
 	CameraBoom->SetupAttachment(GetMesh());
+	// Point de départ de la perche au-dessus du sol : à ras du terrain, elle coince la caméra dessous
+	CameraBoom->SetRelativeLocation(FVector(0.f, 0.f, 200.f));
 	CameraBoom->TargetArmLength = 900.f;
 	CameraBoom->SocketOffset = FVector(0.f, 0.f, 250.f);
 	CameraBoom->bUsePawnControlRotation = true;
