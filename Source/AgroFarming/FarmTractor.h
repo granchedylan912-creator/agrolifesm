@@ -7,7 +7,7 @@
 #include "FarmVehicle.h"
 #include "FarmTractor.generated.h"
 
-/** Roue avant de tracteur : directrice, motrice (4 roues motrices), Ø 1,30 m */
+/** Roue avant de tracteur : directrice, libre, Ø 1,30 m */
 UCLASS()
 class UFarmTractorFrontWheel : public UChaosVehicleWheel
 {

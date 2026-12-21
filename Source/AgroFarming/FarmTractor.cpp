@@ -21,7 +21,9 @@ UFarmTractorFrontWheel::UFarmTractorFrontWheel()
 	WheelMass = 60.f;
 	bAffectedBySteering = true;
 	MaxSteerAngle = 50.f;
-	bAffectedByEngine = true;
+	// Roues avant libres : entraînées au même régime que les grandes roues arrière, elles ripent et empêchent de tourner.
+	// shortcut: pas de 4 roues motrices ; à réintroduire avec un rapport d'avance de l'essieu avant
+	bAffectedByEngine = false;
 	bAffectedByHandbrake = false;
 
 	// L'avant porte environ 40 % des 5 t
@@ -82,9 +84,8 @@ AFarmTractor::AFarmTractor()
 	Movement->TransmissionSetup.ChangeUpRPM = 2100.f;
 	Movement->TransmissionSetup.ChangeDownRPM = 1300.f;
 
-	// Quatre roues motrices, couple partagé à parts égales
-	Movement->DifferentialSetup.DifferentialType = EVehicleDifferential::AllWheelDrive;
-	Movement->DifferentialSetup.FrontRearSplit = 0.5f;
+	// Propulsion (roues arrière motrices), comme un tracteur sur route en 2 roues motrices
+	Movement->DifferentialSetup.DifferentialType = EVehicleDifferential::RearWheelDrive;
 
 	// Os de roue du modèle généré par Tools/Blender/generate_tractor.py
 	Movement->WheelSetups.SetNum(4);
