@@ -81,11 +81,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Farming")
 	float HarvestInFront();
 
-	/** Monte dans le tracteur le plus proche (à moins de EnterTractorDistance). Renvoie vrai si on est monté. */
+	/**
+	 *  Monte dans le véhicule le plus proche (à moins de EnterTractorDistance).
+	 *  Côté client, envoie la demande au serveur et renvoie vrai ; côté serveur, renvoie vrai si on est monté.
+	 */
 	UFUNCTION(BlueprintCallable, Category = "Farming")
 	bool EnterNearbyTractor();
 
-	/** Distance max pour monter dans un tracteur */
+	/** Distance max pour monter dans un véhicule */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Farming", meta = (ClampMin = "0"))
 	float EnterTractorDistance = 400.f;
 
@@ -106,6 +109,10 @@ public:
 	ECropCellState GetTargetCellState(bool& bIsOnField) const;
 
 private:
+
+	/** Demande de montée envoyée au serveur, qui vérifie lui-même la distance */
+	UFUNCTION(Server, Reliable)
+	void ServerEnterNearbyTractor();
 
 	/** Affiche un message de debug (écran + log) */
 	void ShowMessage(const FString& Message, const FColor& Color) const;

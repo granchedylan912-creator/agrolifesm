@@ -3,7 +3,7 @@
 #include "FarmInteractionComponent.h"
 #include "FarmField.h"
 #include "CropData.h"
-#include "FarmTractor.h"
+#include "FarmVehicle.h"
 #include "FarmSubsystem.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
@@ -16,6 +16,9 @@ UFarmInteractionComponent::UFarmInteractionComponent()
 {
 	// Aucune logique par frame : tout est déclenché par les touches
 	PrimaryComponentTick.bCanEverTick = false;
+
+	// Nécessaire pour envoyer des demandes au serveur (monter dans un véhicule)
+	SetIsReplicatedByDefault(true);
 }
 
 AFarmField* UFarmInteractionComponent::FindTargetField(FVector& OutGroundLocation) const
@@ -133,13 +136,19 @@ bool UFarmInteractionComponent::EnterNearbyTractor()
 		return false;
 	}
 
-	// Tracteur le plus proche dans la distance autorisée
-	AFarmTractor* Closest = nullptr;
+	if (!OwnerPawn->HasAuthority())
+	{
+		ServerEnterNearbyTractor();
+		return true;
+	}
+
+	// Véhicule libre le plus proche dans la distance autorisée
+	AFarmVehicle* Closest = nullptr;
 	float ClosestDistSq = FMath::Square(EnterTractorDistance);
-	for (TActorIterator<AFarmTractor> It(GetWorld()); It; ++It)
+	for (TActorIterator<AFarmVehicle> It(GetWorld()); It; ++It)
 	{
 		const float DistSq = FVector::DistSquared(It->GetActorLocation(), OwnerPawn->GetActorLocation());
-		if (DistSq <= ClosestDistSq)
+		if (!It->HasDriver() && DistSq <= ClosestDistSq)
 		{
 			Closest = *It;
 			ClosestDistSq = DistSq;
@@ -148,12 +157,17 @@ bool UFarmInteractionComponent::EnterNearbyTractor()
 
 	if (!Closest)
 	{
-		ShowMessage(TEXT("Aucun tracteur à proximité"), FColor::Red);
+		ShowMessage(TEXT("Aucun véhicule libre à proximité"), FColor::Red);
 		return false;
 	}
 
 	Closest->EnterVehicle(OwnerPawn);
 	return true;
+}
+
+void UFarmInteractionComponent::ServerEnterNearbyTractor_Implementation()
+{
+	EnterNearbyTractor();
 }
 
 void UFarmInteractionComponent::SelectNextCrop()

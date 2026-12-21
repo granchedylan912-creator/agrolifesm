@@ -51,7 +51,8 @@ void UFarmToolComponent::ToggleTool(EFarmToolType Tool)
 
 void UFarmToolComponent::DoWork()
 {
-	if (ActiveTool == EFarmToolType::None)
+	// Les données des champs n'existent de façon fiable que sur le serveur
+	if (ActiveTool == EFarmToolType::None || !GetOwner()->HasAuthority())
 	{
 		return;
 	}
